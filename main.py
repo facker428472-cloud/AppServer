@@ -134,3 +134,112 @@ def users():
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
+@app.route('/api/add_coins', methods=['POST'])
+def add_coins():
+    data = request.json
+    user_id = data.get('user_id')
+    coins = data.get('coins', 0)
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("UPDATE users SET coins = coins + ? WHERE id=?", (coins, user_id))
+    conn.commit()
+    conn.close()
+    return jsonify({"success": True})
+
+@app.route('/api/pvp_battle', methods=['POST'])
+def pvp_battle():
+    data = request.json
+    user_id = data.get('user_id')
+    case_name = data.get('case_name')
+    price = PRICES.get(case_name, 500)
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT coins FROM users WHERE id=?", (user_id,))
+    row = c.fetchone()
+    if not row or row[0] < price:
+        conn.close()
+        return jsonify({"error": "Not enough coins"}), 400
+    # Симуляция PVP (50% победа)
+    win = random.choice([True, False])
+    if win:
+        c.execute("UPDATE users SET coins = coins + ?, wins = wins + 1 WHERE id=?", (price, user_id))
+        result = "win"
+    else:
+        c.execute("UPDATE users SET coins = coins - ?, losses = losses + 1 WHERE id=?", (price, user_id))
+        result = "lose"
+    conn.commit()
+    conn.close()
+    return jsonify({"success": True, "result": result})
+
+@app.route('/api/upgrade', methods=['POST'])
+def upgrade():
+    data = request.json
+    user_id = data.get('user_id')
+    item_id = data.get('item_id')
+    chance = data.get('chance', 0.5)
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND user_id=?", (item_id, user_id))
+    item = c.fetchone()
+    if not item:
+        conn.close()
+        return jsonify({"error": "Item not found"}), 404
+    success = random.random() < chance
+    if success:
+        c.execute("DELETE FROM inventory WHERE id=?", (item_id,))
+        c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", 
+                  (user_id, f"{item[0]} UPGRADED", item[1] * 2))
+    else:
+        c.execute("DELETE FROM inventory WHERE id=?", (item_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"success": success})
+
+@app.route('/api/referral', methods=['GET'])
+def referral():
+    user_id = request.args.get('user_id')
+    code = f"ref_{user_id}"
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,))
+    count = c.fetchone()[0]
+    conn.close()
+    return jsonify({"code": code, "count": count})
+
+@app.route('/api/achievements', methods=['GET'])
+def achievements():
+    user_id = request.args.get('user_id')
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (user_id,))
+    items_count = c.fetchone()[0]
+    conn.close()
+    ach = [
+        {"name": "Кейс-мастер 5", "done": items_count >= 5, "reward": 500},
+        {"name": "Кейс-мастер 10", "done": items_count >= 10, "reward": 1000},
+        {"name": "Коллекционер", "done": items_count >= 20, "reward": 2000}
+    ]
+    return jsonify({"achievements": ach})
+
+@app.route('/api/give_coins', methods=['POST'])
+def give_coins():
+    data = request.json
+    target_id = data.get('user_id')
+    amount = data.get('coins', 0)
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("UPDATE users SET coins = coins + ? WHERE id=?", (amount, target_id))
+    conn.commit()
+    conn.close()
+    return jsonify({"success": True})
+
+@app.route('/api/ban_user', methods=['POST'])
+def ban_user():
+    data = request.json
+    target_id = data.get('user_id')
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("UPDATE users SET is_banned = 1 WHERE id=?", (target_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"success": True})
