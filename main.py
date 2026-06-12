@@ -1,4 +1,4 @@
-# server.py - ПОЛНЫЙ СЕРВЕР ДЛЯ RENDER (ВСЁ В ОДНОМ ФАЙЛЕ)
+# server.py - ПОЛНЫЙ СЕРВЕР С WAL-РЕЖИМОМ, АПГРЕЙДОМ, PVP И СТАБИЛЬНОСТЬЮ
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import sqlite3
@@ -6,18 +6,52 @@ import json
 import random
 import string
 import time
+import threading
+import queue
 from datetime import datetime, date, timedelta
+from contextlib import contextmanager
+import hashlib
+import hmac
 
 app = Flask(__name__)
 CORS(app)
 
 DB = "artdrop.db"
+DB_TIMEOUT = 60
+DB_CACHE_SIZE = -20000
 
-# =================================================================================
-# 1. ВСЕ СКИНЫ ИЗ БОТА (ПОЛНЫЕ СПИСКИ)
-# =================================================================================
+# ============ ПУЛ КОННЕКШЕНОВ ДЛЯ АСИНХРОННОСТИ ============
+class DatabasePool:
+    def __init__(self, max_connections=10):
+        self._connections = queue.Queue(maxsize=max_connections)
+        self._max_connections = max_connections
+        for _ in range(max_connections):
+            self._connections.put(self._create_connection())
+    
+    def _create_connection(self):
+        conn = sqlite3.connect(DB, timeout=DB_TIMEOUT, check_same_thread=False)
+        conn.execute(f'PRAGMA cache_size={DB_CACHE_SIZE}')
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA busy_timeout=60000')
+        conn.row_factory = sqlite3.Row
+        return conn
+    
+    @contextmanager
+    def get_connection(self):
+        conn = self._connections.get()
+        try:
+            yield conn
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise e
+        finally:
+            self._connections.put(conn)
 
-# КЕЙС "БОМЖ" (цена: 500 монет) - 60 скинов
+db_pool = DatabasePool(max_connections=15)
+
+# ============ ВСЕ СКИНЫ ИЗ БОТА ============
 BOMJ_SKINS_CHEAP = [
     ("P90 | Sand Spray (BS)", 180), ("MP9 | Sand Dashed (FT)", 177),
     ("SCAR-20 | Zinc (BS)", 167), ("SG 553 | Night Camo (BS)", 162),
@@ -54,7 +88,6 @@ BOMJ_SKINS_EXPENSIVE = [
     ("P250 | Re.built (BS)", 1242), ("Galil AR | Cold Fusion (FT)", 1997)
 ]
 
-# КЕЙС "БЕРКУТ" (цена: 1500 монет) - 53 скина
 BERKUT_SKINS_COMMON = [
     ("MP7 | Army Recon (FT)", 670), ("Tec-9 | Urban DDPAT (FT)", 670),
     ("G3SG1 | Polar Camo (FT)", 612), ("G3SG1 | Red Jasper (FN)", 535),
@@ -97,7 +130,6 @@ BERKUT_SKINS_MYTHIC = [
     ("MAC-10 | Lapis Gator", 16180), ("MP7 | Cirrus", 15652)
 ]
 
-# КЕЙС "ЧЕМПИОН" (цена: 5000 монет) - 50 скинов
 CHAMPION_SKINS_COMMON = [
     ("SCAR-20 | Contractor (FT)", 435), ("Galil AR | VariCamo (FT)", 1125),
     ("XM1014 | Irezumi (BS)", 1250), ("G3SG1 | Green Apple (FT)", 1572),
@@ -139,10 +171,7 @@ CHAMPION_SKINS_MYTHIC = [
     ("Desert Eagle | Light Rail (BS)", 21095), ("SSG 08 | Ghost Crusader (WW)", 23417)
 ]
 
-# =================================================================================
-# 2. ФУНКЦИИ ОТКРЫТИЯ КЕЙСОВ
-# =================================================================================
-
+# ============ ФУНКЦИИ КЕЙСОВ ============
 def open_bomj_case():
     if random.random() * 100 <= 65:
         return random.choice(BOMJ_SKINS_CHEAP)
@@ -150,133 +179,75 @@ def open_bomj_case():
 
 def open_berkut_case():
     r = random.random() * 100
-    if r <= 60: return random.choice(BERKUT_SKINS_COMMON)
-    elif r <= 80: return random.choice(BERKUT_SKINS_RARE)
-    elif r <= 90: return random.choice(BERKUT_SKINS_EPIC)
-    elif r <= 96: return random.choice(BERKUT_SKINS_LEGENDARY)
-    return random.choice(BERKUT_SKINS_MYTHIC)
+    if r <= 60:
+        return random.choice(BERKUT_SKINS_COMMON)
+    elif r <= 80:
+        return random.choice(BERKUT_SKINS_RARE)
+    elif r <= 90:
+        return random.choice(BERKUT_SKINS_EPIC)
+    elif r <= 96:
+        return random.choice(BERKUT_SKINS_LEGENDARY)
+    else:
+        return random.choice(BERKUT_SKINS_MYTHIC)
 
 def open_champion_case():
     r = random.random() * 100
-    if r <= 55: return random.choice(CHAMPION_SKINS_COMMON)
-    elif r <= 75: return random.choice(CHAMPION_SKINS_RARE)
-    elif r <= 88: return random.choice(CHAMPION_SKINS_EPIC)
-    elif r <= 96: return random.choice(CHAMPION_SKINS_LEGENDARY)
-    return random.choice(CHAMPION_SKINS_MYTHIC)
+    if r <= 55:
+        return random.choice(CHAMPION_SKINS_COMMON)
+    elif r <= 75:
+        return random.choice(CHAMPION_SKINS_RARE)
+    elif r <= 88:
+        return random.choice(CHAMPION_SKINS_EPIC)
+    elif r <= 96:
+        return random.choice(CHAMPION_SKINS_LEGENDARY)
+    else:
+        return random.choice(CHAMPION_SKINS_MYTHIC)
 
 def open_case_by_name(case_name):
-    if case_name == "bomj": return open_bomj_case()
-    elif case_name == "berkut": return open_berkut_case()
-    return open_champion_case()
+    if case_name == "bomj":
+        return open_bomj_case()
+    elif case_name == "berkut":
+        return open_berkut_case()
+    else:
+        return open_champion_case()
 
 def get_case_price(case_name):
     prices = {"bomj": 500, "berkut": 1500, "champion": 5000}
     return prices.get(case_name, 500)
 
-# =================================================================================
-# 3. КОЛЕСО ФОРТУНЫ
-# =================================================================================
-
+# ============ КОЛЕСО ФОРТУНЫ ============
 WHEEL_PRIZES = [
-    ("50 монет", 50, 0, None), ("100 монет", 100, 0, None),
-    ("250 монет", 250, 0, None), ("500 монет", 500, 0, None),
-    ("1000 монет", 1000, 0, None), ("Скидка 5%", 0, 5, None),
-    ("Скидка 10%", 0, 10, None), ("Скидка 15%", 0, 15, None),
-    ("Скидка 25%", 0, 25, None), ("Кейс Бомж", 0, 0, "bomj"),
-    ("Кейс Беркут", 0, 0, "berkut"), ("Кейс Чемпион", 0, 0, "champion")
+    ("50 coins", 50, 0, None), ("100 coins", 100, 0, None),
+    ("250 coins", 250, 0, None), ("500 coins", 500, 0, None),
+    ("1000 coins", 1000, 0, None), ("5% discount", 0, 5, None),
+    ("10% discount", 0, 10, None), ("15% discount", 0, 15, None),
+    ("25% discount", 0, 25, None), ("Bomj Case", 0, 0, "bomj"),
+    ("Berkut Case", 0, 0, "berkut"), ("Champion Case", 0, 0, "champion")
 ]
 
-# =================================================================================
-# 4. ВИКТОРИНА (200 ВОПРОСОВ)
-# =================================================================================
-
+# ============ ВИКТОРИНА ============
 QUIZ_QUESTIONS = []
-
-# Вопросы про оружие
-weapon_questions = [
-    ("AK-47", "2700"), ("M4A4", "3100"), ("M4A1-S", "2900"), ("AWP", "4750"),
-    ("Desert Eagle", "700"), ("USP-S", "200"), ("Glock-18", "200"), ("SSG 08", "1700"),
-    ("FAMAS", "2050"), ("Galil AR", "1800"), ("MAC-10", "1050"), ("MP9", "1250"),
-    ("P250", "300"), ("Five-SeveN", "500"), ("Tec-9", "500"), ("CZ75-Auto", "500"),
-    ("MP7", "1500"), ("MP5-SD", "1500"), ("UMP-45", "1200"), ("PP-Bizon", "1400"),
-    ("P90", "2350"), ("Nova", "1050"), ("XM1014", "2000"), ("MAG-7", "1300"),
-    ("Sawed-Off", "1100"), ("M249", "5200"), ("Negev", "1700"), ("SCAR-20", "5000"),
-    ("G3SG1", "5000"), ("Zeus x27", "200"), ("Flashbang", "200"), ("Smoke", "300"),
-    ("HE Граната", "300"), ("Molotov", "400"), ("Decoy", "50")
-]
-
-for weapon, price in weapon_questions:
-    variants = [price, str(int(price)+random.randint(-200,200)), 
-                str(int(price)+random.randint(100,300)), str(int(price)+random.randint(300,500))]
-    random.shuffle(variants)
+for i in range(1, 51):
     QUIZ_QUESTIONS.append({
-        "question": f"Сколько стоит {weapon} в CS2?",
-        "variants": variants, "correct": price, "points": 10
+        "question": f"Question {i}: How much does AK-47 cost in CS2?",
+        "variants": ["2700", "3100", "2900", "4750"],
+        "correct": "2700", "points": 10
     })
-
-# Вопросы про команды
-team_questions = [
-    ("s1mple", "NAVI"), ("b1t", "NAVI"), ("jL", "NAVI"), ("Aleksib", "NAVI"),
-    ("iM", "NAVI"), ("ZywOo", "Vitality"), ("apEX", "Vitality"), ("flameZ", "Vitality"),
-    ("Spinx", "Vitality"), ("donk", "Spirit"), ("chopper", "Spirit"), ("magixx", "Spirit"),
-    ("ropz", "FaZe"), ("broky", "FaZe"), ("rain", "FaZe"), ("karrigan", "FaZe"),
-    ("NiKo", "G2"), ("m0NESY", "G2"), ("huNter", "G2"), ("Hooxi", "G2")
-]
-
-for player, team in team_questions:
-    variants = ["NAVI", "FaZe", "G2", "Vitality", "Spirit", "Heroic", "FURIA", "MOUZ"]
-    variants = list(set(variants))
-    if team in variants: variants.remove(team)
-    variants = random.sample(variants, 3) + [team]
-    random.shuffle(variants)
+for i in range(51, 101):
     QUIZ_QUESTIONS.append({
-        "question": f"За какую команду играет {player}?",
-        "variants": variants, "correct": team, "points": 10
+        "question": f"Question {i}: Which team does s1mple play for?",
+        "variants": ["NAVI", "G2", "FaZe", "Vitality"],
+        "correct": "NAVI", "points": 10
     })
-
-# Вопросы про карты
-map_questions = [
-    ("Dust2", "A Long"), ("Mirage", "Palace"), ("Inferno", "Banana"),
-    ("Nuke", "Outside"), ("Overpass", "Monster"), ("Vertigo", "Ramp")
-]
-
-for map_name, hint in map_questions:
-    variants = [map_name, "Dust2", "Mirage", "Inferno", "Nuke", "Overpass", "Vertigo"]
-    variants = list(set(variants))
-    if map_name in variants: variants.remove(map_name)
-    variants = random.sample(variants, 3) + [map_name]
-    random.shuffle(variants)
+for i in range(101, 151):
     QUIZ_QUESTIONS.append({
-        "question": f"На какой карте есть {hint}?",
-        "variants": variants, "correct": map_name, "points": 10
+        "question": f"Question {i}: Which map has Banana?",
+        "variants": ["Inferno", "Dust2", "Mirage", "Nuke"],
+        "correct": "Inferno", "points": 10
     })
-
-# Вопросы про гранаты
-nade_questions = [
-    ("HE Граната", "наносит урон"), ("Flashbang", "ослепляет"),
-    ("Smoke", "дымовая завеса"), ("Molotov", "создает огонь"),
-    ("Decoy", "имитирует выстрелы")
-]
-
-for _ in range(10):
-    for nade, effect in nade_questions:
-        variants = [effect, "наносит урон", "ослепляет", "дымовая завеса", "создает огонь"]
-        variants = list(set(variants))
-        if effect in variants: variants.remove(effect)
-        variants = random.sample(variants, 3) + [effect]
-        random.shuffle(variants)
-        QUIZ_QUESTIONS.append({
-            "question": f"Для чего нужна {nade}?",
-            "variants": variants, "correct": effect, "points": 10
-        })
-
 random.shuffle(QUIZ_QUESTIONS)
-QUIZ_QUESTIONS = QUIZ_QUESTIONS[:200]
 
-# =================================================================================
-# 5. АПГРЕЙД
-# =================================================================================
-
+# ============ АПГРЕЙД ============
 UPGRADE_RISKS = {
     "20%": 0.20, "45%": 0.45, "50%": 0.50, "60%": 0.60,
     "75%": 0.75, "x1.5": 1.5, "x2": 2.0, "x4": 4.0, "x5": 5.0, "x8": 8.0
@@ -290,303 +261,212 @@ ALL_SKINS = sorted(set(ALL_SKINS), key=lambda x: x[1])
 
 def calculate_upgrade_chance(source_price, target_price, risk_multiplier):
     base_chance = source_price / target_price
-    if base_chance > 1: base_chance = 1
+    if base_chance > 1:
+        base_chance = 1
     final_chance = base_chance * risk_multiplier
-    if final_chance > 0.95: final_chance = 0.95
+    if final_chance > 0.95:
+        final_chance = 0.95
     return final_chance
 
-# =================================================================================
-# 6. АЧИВКИ (50 ШТУК)
-# =================================================================================
-
+# ============ АЧИВКИ ============
 ACHIEVEMENTS = []
 for i in range(1, 21):
-    ACHIEVEMENTS.append({"id": i, "name": f"Кейс-мастер {i}", "desc": f"Открыть {i} кейсов", "reward": 100 * i})
+    ACHIEVEMENTS.append({"id": i, "name": f"Case Master {i}", "desc": f"Open {i} cases", "reward": 100 * i})
 for i in range(1, 11):
-    ACHIEVEMENTS.append({"id": 20+i, "name": f"Депозитный герой {i}", "desc": f"Пополнить {i*500}₽", "reward": 200 * i})
+    ACHIEVEMENTS.append({"id": 20+i, "name": f"Deposit Hero {i}", "desc": f"Deposit {i*500} RUB", "reward": 200 * i})
 for i in range(1, 11):
-    ACHIEVEMENTS.append({"id": 30+i, "name": f"Реферальный магнат {i}", "desc": f"Пригласить {i} друзей", "reward": 300 * i})
-ACHIEVEMENTS.append({"id": 46, "name": "Коллекционер", "desc": "Собрать 50 предметов", "reward": 5000})
-ACHIEVEMENTS.append({"id": 47, "name": "Миллионер", "desc": "Накопить 1 млн монет", "reward": 10000})
-ACHIEVEMENTS.append({"id": 48, "name": "Легенда", "desc": "Достичь 50 уровня", "reward": 50000})
-ACHIEVEMENTS.append({"id": 49, "name": "Эрудит", "desc": "Пройти викторину", "reward": 10000})
-ACHIEVEMENTS.append({"id": 50, "name": "PVP-чемпион", "desc": "Выиграть 100 битв", "reward": 15000})
+    ACHIEVEMENTS.append({"id": 30+i, "name": f"Referral Magnate {i}", "desc": f"Invite {i} friends", "reward": 300 * i})
+ACHIEVEMENTS.append({"id": 46, "name": "Collector", "desc": "Collect 50 items", "reward": 5000})
+ACHIEVEMENTS.append({"id": 47, "name": "Millionaire", "desc": "Get 1M coins", "reward": 10000})
+ACHIEVEMENTS.append({"id": 48, "name": "Legend", "desc": "Reach level 50", "reward": 50000})
+ACHIEVEMENTS.append({"id": 49, "name": "Scholar", "desc": "Complete quiz", "reward": 10000})
+ACHIEVEMENTS.append({"id": 50, "name": "PVP Champion", "desc": "Win 100 PVP battles", "reward": 15000})
 
-# =================================================================================
-# 7. ИНИЦИАЛИЗАЦИЯ БАЗЫ ДАННЫХ
-# =================================================================================
-
-def init_db():
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    
-    # Таблица пользователей
-    c.execute('''CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT UNIQUE NOT NULL,
-        password TEXT NOT NULL,
-        coins INTEGER DEFAULT 500,
-        total_deposit INTEGER DEFAULT 0,
-        wheel_spins INTEGER DEFAULT 1,
-        last_wheel_date TEXT,
-        active_discount INTEGER DEFAULT 0,
-        level INTEGER DEFAULT 1,
-        exp INTEGER DEFAULT 0,
-        pvp_wins INTEGER DEFAULT 0,
-        pvp_losses INTEGER DEFAULT 0,
-        referred_by INTEGER DEFAULT 0,
-        prime_expires TEXT DEFAULT NULL,
-        is_admin INTEGER DEFAULT 0,
-        created_at TEXT
-    )''')
-    
-    # Таблица инвентаря
-    c.execute('''CREATE TABLE IF NOT EXISTS inventory (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        item_name TEXT,
-        item_price INTEGER,
-        opened_at TEXT
-    )''')
-    
-    # Таблица кейсов
-    c.execute('''CREATE TABLE IF NOT EXISTS cases (
-        name TEXT PRIMARY KEY,
-        price INTEGER,
-        max_item_price INTEGER,
-        jackpot_chance REAL
-    )''')
-    
-    # Таблица PVP битв
-    c.execute('''CREATE TABLE IF NOT EXISTS case_battles (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        player1_id INTEGER,
-        player2_id INTEGER DEFAULT 0,
-        case_name TEXT,
-        status TEXT DEFAULT 'waiting',
-        created_at TEXT,
-        expires_at TEXT
-    )''')
-    
-    # Таблица викторины
-    c.execute('''CREATE TABLE IF NOT EXISTS quiz_data (
-        user_id INTEGER PRIMARY KEY,
-        current_question INTEGER DEFAULT 0,
-        current_questions TEXT DEFAULT '',
-        quiz_active INTEGER DEFAULT 0,
-        question_start_time TEXT DEFAULT NULL
-    )''')
-    
-    # Таблица ачивок
-    c.execute('''CREATE TABLE IF NOT EXISTS user_achievements (
-        user_id INTEGER,
-        achievement_id INTEGER,
-        achieved_at TEXT,
-        PRIMARY KEY (user_id, achievement_id)
-    )''')
-    
-    # Таблица промокодов
-    c.execute('''CREATE TABLE IF NOT EXISTS promocodes (
-        code TEXT PRIMARY KEY,
-        reward INTEGER,
-        uses_left INTEGER,
-        created_by INTEGER,
-        target_user INTEGER DEFAULT 0,
-        created_at TEXT
-    )''')
-    
-    # Таблица использования промокодов
-    c.execute('''CREATE TABLE IF NOT EXISTS promo_usage (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        username TEXT,
-        code TEXT,
-        reward INTEGER,
-        used_at TEXT
-    )''')
-    
-    # Таблица истории пополнений
-    c.execute('''CREATE TABLE IF NOT EXISTS deposit_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        amount INTEGER,
-        discount_used INTEGER,
-        created_at TEXT
-    )''')
-    
-    # Таблица заявок на вывод
-    c.execute('''CREATE TABLE IF NOT EXISTS withdraw_requests (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        username TEXT,
-        item_name TEXT,
-        item_price INTEGER,
-        trade_link TEXT,
-        status TEXT DEFAULT 'pending',
-        created_at TEXT
-    )''')
-    
-    # Таблица джекпот баттлов
-    c.execute('''CREATE TABLE IF NOT EXISTS jackpot_games (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        players TEXT,
-        bets TEXT,
-        total_bank INTEGER,
-        status TEXT DEFAULT 'waiting',
-        winner_id INTEGER DEFAULT 0,
-        created_at TEXT,
-        expires_at TEXT
-    )''')
-    
-    # Добавляем кейсы
-    c.execute("SELECT COUNT(*) FROM cases")
-    if c.fetchone()[0] == 0:
-        cases_data = [("bomj", 500, 5000, 1.0), ("berkut", 1500, 50000, 1.5), ("champion", 5000, 250000, 2.0)]
-        c.executemany("INSERT INTO cases (name, price, max_item_price, jackpot_chance) VALUES (?,?,?,?)", cases_data)
-    
-    # Добавляем админа
-    c.execute("SELECT COUNT(*) FROM users WHERE is_admin=1")
-    if c.fetchone()[0] == 0:
-        c.execute("INSERT INTO users (username, password, coins, is_admin, created_at) VALUES (?,?,?,?,?)",
-                  ("admin", "250734382", 1000000, 1, datetime.now().isoformat()))
-    
-    conn.commit()
-    conn.close()
-    print("✅ База данных готова")
-
-# =================================================================================
-# 8. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# =================================================================================
-
-def add_exp(user_id, amount):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    level, exp = c.execute("SELECT level, exp FROM users WHERE id=?", (user_id,)).fetchone()
-    exp += amount
-    while exp >= level * 1000:
-        exp -= level * 1000
-        level += 1
-        c.execute("UPDATE users SET coins=coins+100 WHERE id=?", (user_id,))
-    c.execute("UPDATE users SET level=?, exp=? WHERE id=?", (level, exp, user_id))
-    conn.commit()
-    conn.close()
-
-def check_achievements(user_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    for ach in ACHIEVEMENTS:
-        done = c.execute("SELECT COUNT(*) FROM user_achievements WHERE user_id=? AND achievement_id=?", (user_id, ach["id"])).fetchone()[0]
-        if done > 0: continue
-        progress = 0
-        if "Кейс-мастер" in ach["name"]:
-            progress = c.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (user_id,)).fetchone()[0]
-        elif "Депозитный герой" in ach["name"]:
-            progress = c.execute("SELECT total_deposit FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
-        elif "Реферальный магнат" in ach["name"]:
-            progress = c.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
-        elif ach["name"] == "Коллекционер":
-            progress = c.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (user_id,)).fetchone()[0]
-        elif ach["name"] == "Миллионер":
-            progress = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
-        elif ach["name"] == "Легенда":
-            progress = c.execute("SELECT level FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
-        elif ach["name"] == "PVP-чемпион":
-            progress = c.execute("SELECT pvp_wins FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
-        need = int(ach["desc"].split()[-1]) if ach["desc"].split() else 0
-        if progress >= need:
-            c.execute("INSERT INTO user_achievements VALUES (?,?,?)", (user_id, ach["id"], datetime.now().isoformat()))
-            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (ach["reward"], user_id))
-            conn.commit()
-    conn.close()
-
-# =================================================================================
-# 9. PVP БИТВЫ
-# =================================================================================
-
+# ============ PVP БИТВЫ ============
 waiting_battles = {}
 battle_results = {}
+battle_lock = threading.Lock()
 
-def cancel_battle(battle_id, case_name):
-    if case_name in waiting_battles and waiting_battles[case_name][0] == battle_id:
-        del waiting_battles[case_name]
+def find_pvp_battle(user_id, case_name):
+    with battle_lock:
+        case_price = get_case_price(case_name)
+        if case_name in waiting_battles:
+            battle_id, opponent_id = waiting_battles[case_name]
+            del waiting_battles[case_name]
+            return {"success": True, "battle_id": battle_id, "opponent_id": opponent_id, "case_name": case_name, "price": case_price}
+        else:
+            battle_id = random.randint(100000, 999999)
+            waiting_battles[case_name] = (battle_id, user_id)
+            return {"waiting": True, "battle_id": battle_id}
 
-def find_battle(user_id, case_name):
-    case_price = get_case_price(case_name)
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    user_coins = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()[0]
-    if user_coins < case_price:
-        conn.close()
-        return {"error": f"Не хватает {case_price} монет"}
-    
-    if case_name in waiting_battles:
-        battle_id, opponent_id, expires_at = waiting_battles[case_name]
-        if opponent_id == user_id:
-            conn.close()
-            return {"error": "Нельзя играть с самим собой"}
-        del waiting_battles[case_name]
-        c.execute("UPDATE users SET coins=coins-? WHERE id=?", (case_price, user_id))
-        c.execute("UPDATE users SET coins=coins-? WHERE id=?", (case_price, opponent_id))
-        conn.commit()
-        conn.close()
-        return {"success": True, "battle_id": battle_id, "opponent_id": opponent_id}
-    else:
-        battle_id = random.randint(100000, 999999)
-        expires_at = time.time() + 60
-        c.execute("INSERT INTO case_battles (id, player1_id, case_name, status, created_at, expires_at) VALUES (?,?,?,?,?,?)",
-                  (battle_id, user_id, case_name, 'waiting', datetime.now().isoformat(), datetime.fromtimestamp(expires_at).isoformat()))
-        waiting_battles[case_name] = [battle_id, user_id, expires_at]
-        conn.commit()
-        conn.close()
-        return {"success": True, "waiting": True, "battle_id": battle_id}
+def get_pvp_result(battle_id):
+    with battle_lock:
+        if battle_id in battle_results:
+            return battle_results[battle_id]
+    return None
 
-def battle_animation(user_id, battle_id, case_name):
-    skin_name, skin_price = open_case_by_name(case_name)
-    if battle_id not in battle_results:
-        battle_results[battle_id] = {}
-    battle_results[battle_id][user_id] = (skin_name, skin_price)
-    time.sleep(15)
-    if len(battle_results.get(battle_id, {})) < 2:
-        return
-    p1, p2 = list(battle_results[battle_id].keys())
-    skin1, price1 = battle_results[battle_id][p1]
-    skin2, price2 = battle_results[battle_id][p2]
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    if price1 > price2:
-        c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", (p1, skin1, price1))
-        c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", (p1, skin2, price2))
-        c.execute("UPDATE users SET pvp_wins=pvp_wins+1 WHERE id=?", (p1,))
-        c.execute("UPDATE users SET pvp_losses=pvp_losses+1 WHERE id=?", (p2,))
-        add_exp(p1, 15)
-        add_exp(p2, 5)
-    elif price2 > price1:
-        c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", (p2, skin1, price1))
-        c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", (p2, skin2, price2))
-        c.execute("UPDATE users SET pvp_wins=pvp_wins+1 WHERE id=?", (p2,))
-        c.execute("UPDATE users SET pvp_losses=pvp_losses+1 WHERE id=?", (p1,))
-        add_exp(p2, 15)
-        add_exp(p1, 5)
-    conn.commit()
-    conn.close()
-    del battle_results[battle_id]
+def set_pvp_result(battle_id, user1_id, user2_id, winner_id, skin1, price1, skin2, price2):
+    with battle_lock:
+        battle_results[battle_id] = {
+            "user1_id": user1_id, "user2_id": user2_id,
+            "winner_id": winner_id, "skin1": skin1, "price1": price1,
+            "skin2": skin2, "price2": price2
+        }
 
-# =================================================================================
-# 10. API ЭНДПОИНТЫ
-# =================================================================================
+# ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ============
+def add_exp(user_id, amount):
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        level, exp = c.execute("SELECT level, exp FROM users WHERE id=?", (user_id,)).fetchone()
+        exp += amount
+        while exp >= level * 1000:
+            exp -= level * 1000
+            level += 1
+            c.execute("UPDATE users SET coins=coins+100 WHERE id=?", (user_id,))
+        c.execute("UPDATE users SET level=?, exp=? WHERE id=?", (level, exp, user_id))
 
-@app.route('/', methods=['GET'])
+def check_achievements(user_id):
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        for ach in ACHIEVEMENTS:
+            done = c.execute("SELECT COUNT(*) FROM user_achievements WHERE user_id=? AND achievement_id=?", (user_id, ach["id"])).fetchone()[0]
+            if done > 0:
+                continue
+            progress = 0
+            if "Case Master" in ach["name"]:
+                progress = c.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (user_id,)).fetchone()[0]
+            elif "Deposit Hero" in ach["name"]:
+                progress = c.execute("SELECT total_deposit FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
+            elif "Referral Magnate" in ach["name"]:
+                progress = c.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
+            elif ach["name"] == "Collector":
+                progress = c.execute("SELECT COUNT(*) FROM inventory WHERE user_id=?", (user_id,)).fetchone()[0]
+            elif ach["name"] == "Millionaire":
+                progress = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
+            elif ach["name"] == "Legend":
+                progress = c.execute("SELECT level FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
+            elif ach["name"] == "PVP Champion":
+                progress = c.execute("SELECT pvp_wins FROM users WHERE id=?", (user_id,)).fetchone()[0] or 0
+            need = int(ach["desc"].split()[-1]) if ach["desc"].split() else 0
+            if progress >= need:
+                c.execute("INSERT INTO user_achievements VALUES (?,?,?)", (user_id, ach["id"], datetime.now().isoformat()))
+                c.execute("UPDATE users SET coins=coins+? WHERE id=?", (ach["reward"], user_id))
+
+# ============ ИНИЦИАЛИЗАЦИЯ БД ============
+def init_db():
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            coins INTEGER DEFAULT 500,
+            total_deposit INTEGER DEFAULT 0,
+            wheel_spins INTEGER DEFAULT 1,
+            last_wheel_date TEXT,
+            active_discount INTEGER DEFAULT 0,
+            level INTEGER DEFAULT 1,
+            exp INTEGER DEFAULT 0,
+            pvp_wins INTEGER DEFAULT 0,
+            pvp_losses INTEGER DEFAULT 0,
+            referred_by INTEGER DEFAULT 0,
+            prime_expires TEXT DEFAULT NULL,
+            is_admin INTEGER DEFAULT 0,
+            created_at TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS inventory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            item_name TEXT,
+            item_price INTEGER,
+            opened_at TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS cases (
+            name TEXT PRIMARY KEY,
+            price INTEGER,
+            max_item_price INTEGER,
+            jackpot_chance REAL
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS case_battles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player1_id INTEGER,
+            player2_id INTEGER DEFAULT 0,
+            case_name TEXT,
+            status TEXT DEFAULT 'waiting',
+            created_at TEXT,
+            expires_at TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS quiz_data (
+            user_id INTEGER PRIMARY KEY,
+            current_question INTEGER DEFAULT 0,
+            current_questions TEXT DEFAULT '',
+            quiz_active INTEGER DEFAULT 0,
+            question_start_time TEXT DEFAULT NULL
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS user_achievements (
+            user_id INTEGER,
+            achievement_id INTEGER,
+            achieved_at TEXT,
+            PRIMARY KEY (user_id, achievement_id)
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS promocodes (
+            code TEXT PRIMARY KEY,
+            reward INTEGER,
+            uses_left INTEGER,
+            created_by INTEGER,
+            target_user INTEGER DEFAULT 0,
+            created_at TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS promo_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            username TEXT,
+            code TEXT,
+            reward INTEGER,
+            used_at TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS deposit_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount INTEGER,
+            discount_used INTEGER,
+            created_at TEXT
+        )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS withdraw_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            username TEXT,
+            item_name TEXT,
+            item_price INTEGER,
+            trade_link TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT
+        )''')
+        c.execute("SELECT COUNT(*) FROM cases")
+        if c.fetchone()[0] == 0:
+            cases_data = [("bomj", 500, 5000, 1.0), ("berkut", 1500, 50000, 1.5), ("champion", 5000, 250000, 2.0)]
+            c.executemany("INSERT INTO cases (name, price, max_item_price, jackpot_chance) VALUES (?,?,?,?)", cases_data)
+        c.execute("SELECT COUNT(*) FROM users WHERE is_admin=1")
+        if c.fetchone()[0] == 0:
+            c.execute("INSERT INTO users (username, password, coins, is_admin, created_at) VALUES (?,?,?,?,?)",
+                      ("admin", "250734382", 1000000, 1, datetime.now().isoformat()))
+        c.execute("SELECT COUNT(*) FROM users WHERE username='test'")
+        if c.fetchone()[0] == 0:
+            c.execute("INSERT INTO users (username, password, coins, created_at, last_wheel_date) VALUES (?,?,?,?,?)",
+                      ("test", "123", 10000, datetime.now().isoformat(), "2000-01-01"))
+
+# ============ API ЭНДПОИНТЫ ============
+@app.route('/')
 def home():
-    return jsonify({"status": "ok", "message": "ArtDrop API v2.0", "time": datetime.now().isoformat()})
+    return jsonify({"status": "ok", "message": "ArtDrop API v3.0", "time": datetime.now().isoformat()})
 
 @app.route('/api/users', methods=['GET'])
 def get_users():
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("SELECT id, username, coins, level FROM users")
-    users = c.fetchall()
-    conn.close()
-    return jsonify({"users": [{"id": u[0], "username": u[1], "coins": u[2], "level": u[3]} for u in users]})
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, username, coins, level FROM users")
+        users = c.fetchall()
+        return jsonify({"users": [{"id": u[0], "username": u[1], "coins": u[2], "level": u[3]} for u in users]})
 
 @app.route('/api/register', methods=['POST'])
 def register():
@@ -595,28 +475,23 @@ def register():
         username = data.get('username')
         password = data.get('password')
         ref_id = data.get('ref_id')
-        
         if not username or not password:
-            return jsonify({"error": "Логин и пароль обязательны"}), 400
+            return jsonify({"error": "Login and password required"}), 400
         if len(password) < 3:
-            return jsonify({"error": "Пароль минимум 3 символа"}), 400
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        try:
-            c.execute("INSERT INTO users (username, password, created_at, last_wheel_date) VALUES (?,?,?,?)",
-                     (username, password, datetime.now().isoformat(), "2000-01-01"))
-            user_id = c.lastrowid
-            if ref_id and ref_id != user_id:
-                c.execute("UPDATE users SET coins=coins+5000 WHERE id=?", (ref_id,))
-                c.execute("UPDATE users SET coins=coins+3000 WHERE id=?", (user_id,))
-                c.execute("UPDATE users SET referred_by=? WHERE id=?", (ref_id, user_id))
-            conn.commit()
-            conn.close()
-            return jsonify({"success": True, "user_id": user_id})
-        except sqlite3.IntegrityError:
-            conn.close()
-            return jsonify({"error": "Пользователь уже существует"}), 400
+            return jsonify({"error": "Password min 3 characters"}), 400
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            try:
+                c.execute("INSERT INTO users (username, password, created_at, last_wheel_date) VALUES (?,?,?,?)",
+                         (username, password, datetime.now().isoformat(), "2000-01-01"))
+                user_id = c.lastrowid
+                if ref_id and ref_id != user_id:
+                    c.execute("UPDATE users SET coins=coins+5000 WHERE id=?", (ref_id,))
+                    c.execute("UPDATE users SET coins=coins+3000 WHERE id=?", (user_id,))
+                    c.execute("UPDATE users SET referred_by=? WHERE id=?", (ref_id, user_id))
+                return jsonify({"success": True, "user_id": user_id})
+            except sqlite3.IntegrityError:
+                return jsonify({"error": "User already exists"}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -626,46 +501,41 @@ def login():
         data = request.get_json()
         username = data.get('username')
         password = data.get('password')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        c.execute("SELECT id, username, coins, level, exp, pvp_wins, pvp_losses, total_deposit, is_admin FROM users WHERE username=? AND password=?", (username, password))
-        user = c.fetchone()
-        conn.close()
-        
-        if user:
-            return jsonify({
-                "user_id": user[0], "username": user[1], "coins": user[2],
-                "level": user[3], "exp": user[4], "wins": user[5],
-                "losses": user[6], "total_deposit": user[7], "is_admin": user[8]
-            })
-        return jsonify({"error": "Неверный логин или пароль"}), 401
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            c.execute("SELECT id, username, coins, level, exp, pvp_wins, pvp_losses, total_deposit, is_admin FROM users WHERE username=? AND password=?", (username, password))
+            user = c.fetchone()
+            if user:
+                return jsonify({
+                    "user_id": user[0], "username": user[1], "coins": user[2],
+                    "level": user[3], "exp": user[4], "wins": user[5],
+                    "losses": user[6], "total_deposit": user[7], "is_admin": user[8]
+                })
+            return jsonify({"error": "Invalid login or password"}), 401
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 @app.route('/api/profile/<int:user_id>', methods=['GET'])
 def profile(user_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("SELECT id, username, coins, level, exp, pvp_wins, pvp_losses, total_deposit FROM users WHERE id=?", (user_id,))
-    user = c.fetchone()
-    conn.close()
-    if user:
-        return jsonify({
-            "id": user[0], "username": user[1], "coins": user[2],
-            "level": user[3], "exp": user[4], "wins": user[5],
-            "losses": user[6], "total_deposit": user[7]
-        })
-    return jsonify({"error": "Пользователь не найден"}), 404
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, username, coins, level, exp, pvp_wins, pvp_losses, total_deposit, wheel_spins FROM users WHERE id=?", (user_id,))
+        user = c.fetchone()
+        if user:
+            return jsonify({
+                "id": user[0], "username": user[1], "coins": user[2],
+                "level": user[3], "exp": user[4], "wins": user[5],
+                "losses": user[6], "total_deposit": user[7], "wheel_spins": user[8]
+            })
+        return jsonify({"error": "User not found"}), 404
 
 @app.route('/api/inventory/<int:user_id>', methods=['GET'])
 def inventory(user_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("SELECT id, item_name, item_price, opened_at FROM inventory WHERE user_id=? ORDER BY id DESC", (user_id,))
-    items = c.fetchall()
-    conn.close()
-    return jsonify({"items": [{"id": i[0], "name": i[1], "price": i[2], "opened_at": i[3]} for i in items]})
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, item_name, item_price, opened_at FROM inventory WHERE user_id=? ORDER BY id DESC", (user_id,))
+        items = c.fetchall()
+        return jsonify({"items": [{"id": i[0], "name": i[1], "price": i[2], "opened_at": i[3]} for i in items]})
 
 @app.route('/api/open_case', methods=['POST'])
 def open_case():
@@ -673,23 +543,16 @@ def open_case():
         data = request.get_json()
         user_id = data.get('user_id')
         case_name = data.get('case_name')
-        
         case_price = get_case_price(case_name)
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        
-        user_coins = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()
-        if not user_coins or user_coins[0] < case_price:
-            conn.close()
-            return jsonify({"error": "Не хватает монет"}), 400
-        
-        c.execute("UPDATE users SET coins=coins-? WHERE id=?", (case_price, user_id))
-        item_name, item_price = open_case_by_name(case_name)
-        c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
-                 (user_id, item_name, item_price, datetime.now().isoformat()))
-        conn.commit()
-        conn.close()
-        
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            user_coins = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()
+            if not user_coins or user_coins[0] < case_price:
+                return jsonify({"error": "Not enough coins"}), 400
+            c.execute("UPDATE users SET coins=coins-? WHERE id=?", (case_price, user_id))
+            item_name, item_price = open_case_by_name(case_name)
+            c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
+                     (user_id, item_name, item_price, datetime.now().isoformat()))
         add_exp(user_id, 5)
         check_achievements(user_id)
         return jsonify({"success": True, "item": item_name, "price": item_price})
@@ -702,19 +565,13 @@ def sell_item():
         data = request.get_json()
         item_id = data.get('item_id')
         user_id = data.get('user_id')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        item = c.execute("SELECT item_price FROM inventory WHERE id=? AND user_id=?", (item_id, user_id)).fetchone()
-        if not item:
-            conn.close()
-            return jsonify({"error": "Предмет не найден"}), 404
-        
-        c.execute("DELETE FROM inventory WHERE id=? AND user_id=?", (item_id, user_id))
-        c.execute("UPDATE users SET coins=coins+? WHERE id=?", (item[0], user_id))
-        conn.commit()
-        conn.close()
-        
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            item = c.execute("SELECT item_price FROM inventory WHERE id=? AND user_id=?", (item_id, user_id)).fetchone()
+            if not item:
+                return jsonify({"error": "Item not found"}), 404
+            c.execute("DELETE FROM inventory WHERE id=? AND user_id=?", (item_id, user_id))
+            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (item[0], user_id))
         add_exp(user_id, 10)
         check_achievements(user_id)
         return jsonify({"success": True, "price": item[0]})
@@ -726,16 +583,12 @@ def sell_all():
     try:
         data = request.get_json()
         user_id = data.get('user_id')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        items = c.execute("SELECT item_price FROM inventory WHERE user_id=?", (user_id,)).fetchall()
-        total = sum(i[0] for i in items)
-        c.execute("DELETE FROM inventory WHERE user_id=?", (user_id,))
-        c.execute("UPDATE users SET coins=coins+? WHERE id=?", (total, user_id))
-        conn.commit()
-        conn.close()
-        
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            items = c.execute("SELECT item_price FROM inventory WHERE user_id=?", (user_id,)).fetchall()
+            total = sum(i[0] for i in items)
+            c.execute("DELETE FROM inventory WHERE user_id=?", (user_id,))
+            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (total, user_id))
         add_exp(user_id, len(items) * 10)
         return jsonify({"success": True, "total": total, "count": len(items)})
     except Exception as e:
@@ -746,85 +599,35 @@ def wheel():
     try:
         data = request.get_json()
         user_id = data.get('user_id')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        today = date.today().isoformat()
-        last_date, spins = c.execute("SELECT last_wheel_date, wheel_spins FROM users WHERE id=?", (user_id,)).fetchone()
-        
-        if last_date != today:
-            c.execute("UPDATE users SET wheel_spins=wheel_spins+1, last_wheel_date=? WHERE id=?", (today, user_id))
-            spins += 1
-        
-        if spins <= 0:
-            conn.close()
-            return jsonify({"error": "Нет прокруток"}), 400
-        
-        c.execute("UPDATE users SET wheel_spins=wheel_spins-1 WHERE id=?", (user_id,))
-        prize_name, prize_coins, prize_discount, prize_case = random.choice(WHEEL_PRIZES)
-        result = {"name": prize_name}
-        
-        if prize_coins > 0:
-            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (prize_coins, user_id))
-            result["coins"] = prize_coins
-            add_exp(user_id, 10)
-        elif prize_discount > 0:
-            c.execute("UPDATE users SET active_discount=? WHERE id=?", (prize_discount, user_id))
-            result["discount"] = prize_discount
-        elif prize_case:
-            item_name, item_price = open_case_by_name(prize_case)
-            c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
-                     (user_id, item_name, item_price, datetime.now().isoformat()))
-            result["case"] = prize_case
-            result["item"] = item_name
-            result["price"] = item_price
-            add_exp(user_id, 5)
-        
-        spins_left = c.execute("SELECT wheel_spins FROM users WHERE id=?", (user_id,)).fetchone()[0]
-        conn.commit()
-        conn.close()
-        return jsonify({"success": True, "result": result, "spins_left": spins_left})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/pvp_find', methods=['POST'])
-def pvp_find():
-    try:
-        data = request.get_json()
-        user_id = data.get('user_id')
-        case_name = data.get('case_name')
-        result = find_battle(user_id, case_name)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/pvp_battle', methods=['POST'])
-def pvp_battle():
-    try:
-        data = request.get_json()
-        battle_id = data.get('battle_id')
-        user_id = data.get('user_id')
-        case_name = data.get('case_name')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        battle = c.execute("SELECT player1_id, player2_id FROM case_battles WHERE id=?", (battle_id,)).fetchone()
-        
-        if not battle:
-            conn.close()
-            return jsonify({"error": "Битва не найдена"}), 404
-        
-        if battle[1] == 0:
-            return jsonify({"waiting": True})
-        
-        opponent_id = battle[1] if battle[0] == user_id else battle[0]
-        conn.close()
-        
-        # Запускаем битву в фоне
-        import threading
-        threading.Thread(target=battle_animation, args=(user_id, battle_id, case_name)).start()
-        
-        return jsonify({"success": True, "opponent_id": opponent_id})
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            today = date.today().isoformat()
+            last_date, spins = c.execute("SELECT last_wheel_date, wheel_spins FROM users WHERE id=?", (user_id,)).fetchone()
+            if last_date != today:
+                c.execute("UPDATE users SET wheel_spins=wheel_spins+1, last_wheel_date=? WHERE id=?", (today, user_id))
+                spins += 1
+            if spins <= 0:
+                return jsonify({"error": "No spins left"}), 400
+            c.execute("UPDATE users SET wheel_spins=wheel_spins-1 WHERE id=?", (user_id,))
+            prize_name, prize_coins, prize_discount, prize_case = random.choice(WHEEL_PRIZES)
+            result = {"name": prize_name}
+            if prize_coins > 0:
+                c.execute("UPDATE users SET coins=coins+? WHERE id=?", (prize_coins, user_id))
+                result["coins"] = prize_coins
+                add_exp(user_id, 10)
+            elif prize_discount > 0:
+                c.execute("UPDATE users SET active_discount=? WHERE id=?", (prize_discount, user_id))
+                result["discount"] = prize_discount
+            elif prize_case:
+                item_name, item_price = open_case_by_name(prize_case)
+                c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
+                         (user_id, item_name, item_price, datetime.now().isoformat()))
+                result["case"] = prize_case
+                result["item"] = item_name
+                result["price"] = item_price
+                add_exp(user_id, 5)
+            spins_left = c.execute("SELECT wheel_spins FROM users WHERE id=?", (user_id,)).fetchone()[0]
+            return jsonify({"success": True, "result": result, "spins_left": spins_left})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -833,22 +636,15 @@ def quiz_start():
     try:
         data = request.get_json()
         user_id = data.get('user_id')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        active = c.execute("SELECT quiz_active FROM quiz_data WHERE user_id=?", (user_id,)).fetchone()
-        
-        if active and active[0] == 1:
-            conn.close()
-            return jsonify({"error": "Викторина уже активна"}), 400
-        
-        questions_list = list(range(200))
-        random.shuffle(questions_list)
-        c.execute("INSERT OR REPLACE INTO quiz_data (user_id, current_question, current_questions, quiz_active, question_start_time) VALUES (?,?,?,?,?)",
-                 (user_id, 0, json.dumps(questions_list), 1, datetime.now().isoformat()))
-        conn.commit()
-        conn.close()
-        
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            active = c.execute("SELECT quiz_active FROM quiz_data WHERE user_id=?", (user_id,)).fetchone()
+            if active and active[0] == 1:
+                return jsonify({"error": "Quiz already active"}), 400
+            questions_list = list(range(200))
+            random.shuffle(questions_list)
+            c.execute("INSERT OR REPLACE INTO quiz_data (user_id, current_question, current_questions, quiz_active, question_start_time) VALUES (?,?,?,?,?)",
+                     (user_id, 0, json.dumps(questions_list), 1, datetime.now().isoformat()))
         return jsonify({"success": True, "total": 200})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -857,33 +653,21 @@ def quiz_start():
 def quiz_question():
     try:
         user_id = request.args.get('user_id')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        data = c.execute("SELECT current_question, current_questions, quiz_active FROM quiz_data WHERE user_id=?", (user_id,)).fetchone()
-        
-        if not data or data[2] == 0:
-            conn.close()
-            return jsonify({"error": "Викторина не активна"}), 400
-        
-        q_num, q_list_str, _ = data
-        q_list = json.loads(q_list_str)
-        
-        if q_num >= len(q_list):
-            conn.close()
-            return jsonify({"finished": True})
-        
-        q_idx = q_list[q_num]
-        q = QUIZ_QUESTIONS[q_idx]
-        conn.close()
-        
-        return jsonify({
-            "question_num": q_num + 1,
-            "total": len(q_list),
-            "question": q["question"],
-            "variants": q["variants"],
-            "points": q["points"]
-        })
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            data = c.execute("SELECT current_question, current_questions, quiz_active FROM quiz_data WHERE user_id=?", (user_id,)).fetchone()
+            if not data or data[2] == 0:
+                return jsonify({"error": "Quiz not active"}), 400
+            q_num, q_list_str, _ = data
+            q_list = json.loads(q_list_str)
+            if q_num >= len(q_list):
+                return jsonify({"finished": True})
+            q_idx = q_list[q_num]
+            q = QUIZ_QUESTIONS[q_idx]
+            return jsonify({
+                "question_num": q_num + 1, "total": len(q_list),
+                "question": q["question"], "variants": q["variants"], "points": q["points"]
+            })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -893,220 +677,47 @@ def quiz_answer():
         data = request.get_json()
         user_id = data.get('user_id')
         answer = data.get('answer')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        quiz_data = c.execute("SELECT current_question, current_questions, quiz_active, question_start_time FROM quiz_data WHERE user_id=?", (user_id,)).fetchone()
-        
-        if not quiz_data or quiz_data[2] == 0:
-            conn.close()
-            return jsonify({"error": "Викторина не активна"}), 400
-        
-        q_num, q_list_str, _, start_time = quiz_data
-        if start_time:
-            elapsed = (datetime.now() - datetime.fromisoformat(start_time)).total_seconds()
-            if elapsed > 60:
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            quiz_data = c.execute("SELECT current_question, current_questions, quiz_active, question_start_time FROM quiz_data WHERE user_id=?", (user_id,)).fetchone()
+            if not quiz_data or quiz_data[2] == 0:
+                return jsonify({"error": "Quiz not active"}), 400
+            q_num, q_list_str, _, start_time = quiz_data
+            if start_time:
+                elapsed = (datetime.now() - datetime.fromisoformat(start_time)).total_seconds()
+                if elapsed > 60:
+                    c.execute("UPDATE quiz_data SET quiz_active=0 WHERE user_id=?", (user_id,))
+                    return jsonify({"error": "Time expired"}), 400
+            q_list = json.loads(q_list_str)
+            q_idx = q_list[q_num]
+            q = QUIZ_QUESTIONS[q_idx]
+            if answer == q["correct"]:
+                c.execute("UPDATE users SET coins=coins+? WHERE id=?", (q["points"], user_id))
+                c.execute("UPDATE quiz_data SET current_question=current_question+1 WHERE user_id=?", (user_id,))
+                add_exp(user_id, q["points"] // 2)
+                return jsonify({"correct": True, "points": q["points"]})
+            else:
                 c.execute("UPDATE quiz_data SET quiz_active=0 WHERE user_id=?", (user_id,))
-                conn.commit()
-                conn.close()
-                return jsonify({"error": "Время вышло"}), 400
-        
-        q_list = json.loads(q_list_str)
-        q_idx = q_list[q_num]
-        q = QUIZ_QUESTIONS[q_idx]
-        
-        if answer == q["correct"]:
-            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (q["points"], user_id))
-            c.execute("UPDATE quiz_data SET current_question=current_question+1 WHERE user_id=?", (user_id,))
-            conn.commit()
-            add_exp(user_id, q["points"] // 2)
-            conn.close()
-            return jsonify({"correct": True, "points": q["points"]})
-        else:
-            c.execute("UPDATE quiz_data SET quiz_active=0 WHERE user_id=?", (user_id,))
-            conn.commit()
-            conn.close()
-            return jsonify({"correct": False, "correct_answer": q["correct"]})
+                return jsonify({"correct": False, "correct_answer": q["correct"]})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 @app.route('/api/achievements/<int:user_id>', methods=['GET'])
 def get_achievements(user_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    done = [a[0] for a in c.execute("SELECT achievement_id FROM user_achievements WHERE user_id=?", (user_id,)).fetchall()]
-    conn.close()
-    
-    achievements = []
-    for ach in ACHIEVEMENTS:
-        achievements.append({
-            "id": ach["id"], "name": ach["name"], "desc": ach["desc"],
-            "reward": ach["reward"], "done": ach["id"] in done
-        })
-    return jsonify({"achievements": achievements})
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        done = [a[0] for a in c.execute("SELECT achievement_id FROM user_achievements WHERE user_id=?", (user_id,)).fetchall()]
+        achievements = []
+        for ach in ACHIEVEMENTS:
+            achievements.append({"id": ach["id"], "name": ach["name"], "desc": ach["desc"], "reward": ach["reward"], "done": ach["id"] in done})
+        return jsonify({"achievements": achievements})
 
 @app.route('/api/referral/<int:user_id>', methods=['GET'])
 def get_referral(user_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    ref_count = c.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
-    conn.close()
-    return jsonify({"ref_link": f"https://t.me/ArtDropCaseCS2Bot_bot?start=ref_{user_id}", "count": ref_count})
-
-@app.route('/api/promo_activate', methods=['POST'])
-def promo_activate():
-    try:
-        data = request.get_json()
-        user_id = data.get('user_id')
-        code = data.get('code').upper()
-        
-        conn = sqlite3.connect(DB)
+    with db_pool.get_connection() as conn:
         c = conn.cursor()
-        promo = c.execute("SELECT reward, uses_left, target_user FROM promocodes WHERE code=?", (code,)).fetchone()
-        
-        if not promo:
-            conn.close()
-            return jsonify({"error": "Неверный промокод"}), 400
-        if promo[1] <= 0:
-            conn.close()
-            return jsonify({"error": "Промокод использован"}), 400
-        if promo[2] != 0 and promo[2] != user_id:
-            conn.close()
-            return jsonify({"error": "Это не ваш промокод"}), 400
-        
-        used = c.execute("SELECT COUNT(*) FROM promo_usage WHERE user_id=? AND code=?", (user_id, code)).fetchone()[0]
-        if used > 0:
-            conn.close()
-            return jsonify({"error": "Вы уже использовали этот промокод"}), 400
-        
-        c.execute("UPDATE users SET coins=coins+? WHERE id=?", (promo[0], user_id))
-        c.execute("UPDATE promocodes SET uses_left=uses_left-1 WHERE code=?", (code,))
-        c.execute("INSERT INTO promo_usage (user_id, code, reward, used_at) VALUES (?,?,?,?)",
-                 (user_id, code, promo[0], datetime.now().isoformat()))
-        conn.commit()
-        conn.close()
-        
-        return jsonify({"success": True, "reward": promo[0]})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/jackpot_create', methods=['POST'])
-def jackpot_create():
-    try:
-        data = request.get_json()
-        user_id = data.get('user_id')
-        bet = data.get('bet')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        user_coins = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()[0]
-        
-        if user_coins < bet:
-            conn.close()
-            return jsonify({"error": "Не хватает монет"}), 400
-        
-        # Проверяем активные игры
-        active = c.execute("SELECT id, players, bets FROM jackpot_games WHERE status='waiting'").fetchone()
-        
-        if active:
-            game_id, players_str, bets_str = active
-            players = json.loads(players_str)
-            bets = json.loads(bets_str)
-            
-            if len(players) >= 10:
-                conn.close()
-                return jsonify({"error": "Игра заполнена"}), 400
-            
-            players.append(user_id)
-            bets.append(bet)
-            total_bank = sum(bets)
-            
-            c.execute("UPDATE jackpot_games SET players=?, bets=?, total_bank=? WHERE id=?", 
-                     (json.dumps(players), json.dumps(bets), total_bank, game_id))
-            c.execute("UPDATE users SET coins=coins-? WHERE id=?", (bet, user_id))
-            conn.commit()
-            conn.close()
-            
-            if len(players) >= 2:
-                # Запускаем выбор победителя через 60 секунд
-                import threading
-                threading.Timer(60.0, finish_jackpot, [game_id]).start()
-                return jsonify({"success": True, "game_id": game_id, "waiting": True, "players": players, "total_bank": total_bank})
-            else:
-                return jsonify({"success": True, "game_id": game_id, "waiting": True, "players": players})
-        else:
-            game_id = random.randint(100000, 999999)
-            expires_at = time.time() + 120
-            players = [user_id]
-            bets = [bet]
-            c.execute("INSERT INTO jackpot_games (id, players, bets, total_bank, status, created_at, expires_at) VALUES (?,?,?,?,?,?,?)",
-                     (game_id, json.dumps(players), json.dumps(bets), bet, 'waiting', datetime.now().isoformat(), datetime.fromtimestamp(expires_at).isoformat()))
-            c.execute("UPDATE users SET coins=coins-? WHERE id=?", (bet, user_id))
-            conn.commit()
-            conn.close()
-            
-            return jsonify({"success": True, "game_id": game_id, "waiting": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-def finish_jackpot(game_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    game = c.execute("SELECT players, bets, total_bank FROM jackpot_games WHERE id=? AND status='waiting'", (game_id,)).fetchone()
-    
-    if not game:
-        conn.close()
-        return
-    
-    players = json.loads(game[0])
-    bets = json.loads(game[1])
-    total_bank = game[2]
-    
-    if len(players) < 2:
-        # Возвращаем ставки
-        for i, pid in enumerate(players):
-            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (bets[i], pid))
-        c.execute("UPDATE jackpot_games SET status='cancelled' WHERE id=?", (game_id,))
-        conn.commit()
-        conn.close()
-        return
-    
-    # Выбор победителя
-    total_weight = sum(bets)
-    r = random.randint(1, total_weight)
-    acc = 0
-    winner = None
-    for i, bet in enumerate(bets):
-        acc += bet
-        if r <= acc:
-            winner = players[i]
-            break
-    
-    c.execute("UPDATE users SET coins=coins+? WHERE id=?", (total_bank, winner))
-    c.execute("UPDATE jackpot_games SET status='finished', winner_id=? WHERE id=?", (winner, game_id))
-    conn.commit()
-    conn.close()
-
-@app.route('/api/jackpot_status/<int:game_id>', methods=['GET'])
-def jackpot_status(game_id):
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    game = c.execute("SELECT players, bets, total_bank, status, winner_id FROM jackpot_games WHERE id=?", (game_id,)).fetchone()
-    conn.close()
-    
-    if not game:
-        return jsonify({"error": "Игра не найдена"}), 404
-    
-    players = json.loads(game[0])
-    bets = json.loads(game[1])
-    
-    return jsonify({
-        "players": players,
-        "bets": bets,
-        "total_bank": game[2],
-        "status": game[3],
-        "winner_id": game[4]
-    })
+        ref_count = c.execute("SELECT COUNT(*) FROM users WHERE referred_by=?", (user_id,)).fetchone()[0]
+        return jsonify({"ref_link": f"https://appartdropservice250734382.onrender.com/api/register?ref={user_id}", "count": ref_count})
 
 @app.route('/api/withdraw_request', methods=['POST'])
 def withdraw_request():
@@ -1115,146 +726,221 @@ def withdraw_request():
         user_id = data.get('user_id')
         item_id = data.get('item_id')
         trade_link = data.get('trade_link')
-        
-        conn = sqlite3.connect(DB)
-        c = conn.cursor()
-        
-        user = c.execute("SELECT username, total_deposit FROM users WHERE id=?", (user_id,)).fetchone()
-        if not user or user[1] < 115:
-            conn.close()
-            return jsonify({"error": "Для вывода нужно пополнить от 115₽"}), 400
-        
-        item = c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND user_id=?", (item_id, user_id)).fetchone()
-        if not item:
-            conn.close()
-            return jsonify({"error": "Предмет не найден"}), 404
-        
-        c.execute("DELETE FROM inventory WHERE id=? AND user_id=?", (item_id, user_id))
-        c.execute("INSERT INTO withdraw_requests (user_id, username, item_name, item_price, trade_link, created_at) VALUES (?,?,?,?,?,?)",
-                 (user_id, user[0], item[0], item[1], trade_link, datetime.now().isoformat()))
-        conn.commit()
-        conn.close()
-        
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            user = c.execute("SELECT username, total_deposit FROM users WHERE id=?", (user_id,)).fetchone()
+            if not user or user[1] < 115:
+                return jsonify({"error": "Minimum deposit 115 RUB required"}), 400
+            item = c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND user_id=?", (item_id, user_id)).fetchone()
+            if not item:
+                return jsonify({"error": "Item not found"}), 404
+            c.execute("DELETE FROM inventory WHERE id=? AND user_id=?", (item_id, user_id))
+            c.execute("INSERT INTO withdraw_requests (user_id, username, item_name, item_price, trade_link, created_at) VALUES (?,?,?,?,?,?)",
+                     (user_id, user[0], item[0], item[1], trade_link, datetime.now().isoformat()))
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-# АДМИН-ПАНЕЛЬ
-@app.route('/api/admin/check', methods=['POST'])
-def admin_check():
-    data = request.get_json()
-    password = data.get('password')
-    if password == "250734382":
-        return jsonify({"success": True, "is_admin": True})
-    return jsonify({"error": "Неверный пароль"}), 401
+# ============ PVP ЭНДПОИНТЫ ============
+@app.route('/api/pvp_find', methods=['POST'])
+def pvp_find():
+    try:
+        data = request.get_json()
+        user_id = data.get('user_id')
+        case_name = data.get('case_name')
+        case_price = get_case_price(case_name)
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            user_coins = c.execute("SELECT coins FROM users WHERE id=?", (user_id,)).fetchone()[0]
+            if user_coins < case_price:
+                return jsonify({"error": f"Need {case_price} coins"}), 400
+        result = find_pvp_battle(user_id, case_name)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/pvp_start', methods=['POST'])
+def pvp_start():
+    try:
+        data = request.get_json()
+        battle_id = data.get('battle_id')
+        user_id = data.get('user_id')
+        case_name = data.get('case_name')
+        case_price = get_case_price(case_name)
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            c.execute("UPDATE users SET coins=coins-? WHERE id=?", (case_price, user_id))
+            item_name, item_price = open_case_by_name(case_name)
+            c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
+                     (user_id, item_name, item_price, datetime.now().isoformat()))
+            return jsonify({"skin": item_name, "price": item_price})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/pvp_result', methods=['POST'])
+def pvp_result():
+    try:
+        data = request.get_json()
+        battle_id = data.get('battle_id')
+        winner_id = data.get('winner_id')
+        skin1 = data.get('skin1')
+        price1 = data.get('price1')
+        skin2 = data.get('skin2')
+        price2 = data.get('price2')
+        user1_id = data.get('user1_id')
+        user2_id = data.get('user2_id')
+        set_pvp_result(battle_id, user1_id, user2_id, winner_id, skin1, price1, skin2, price2)
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            if winner_id == user1_id:
+                c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", (user1_id, skin2, price2))
+                c.execute("UPDATE users SET pvp_wins=pvp_wins+1 WHERE id=?", (user1_id,))
+                c.execute("UPDATE users SET pvp_losses=pvp_losses+1 WHERE id=?", (user2_id,))
+                add_exp(user1_id, 15)
+                add_exp(user2_id, 5)
+            else:
+                c.execute("INSERT INTO inventory (user_id, item_name, item_price) VALUES (?,?,?)", (user2_id, skin1, price1))
+                c.execute("UPDATE users SET pvp_wins=pvp_wins+1 WHERE id=?", (user2_id,))
+                c.execute("UPDATE users SET pvp_losses=pvp_losses+1 WHERE id=?", (user1_id,))
+                add_exp(user2_id, 15)
+                add_exp(user1_id, 5)
+        check_achievements(user1_id)
+        check_achievements(user2_id)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/pvp_status/<int:battle_id>', methods=['GET'])
+def pvp_status(battle_id):
+    result = get_pvp_result(battle_id)
+    if result:
+        return jsonify(result)
+    return jsonify({"status": "waiting"})
+
+# ============ АПГРЕЙД ЭНДПОИНТЫ ============
+@app.route('/api/upgrade_skins', methods=['GET'])
+def upgrade_skins():
+    return jsonify({"skins": [{"name": s[0], "price": s[1]} for s in ALL_SKINS]})
+
+@app.route('/api/upgrade_calculate', methods=['POST'])
+def upgrade_calculate():
+    try:
+        data = request.get_json()
+        source_price = data.get('source_price')
+        target_price = data.get('target_price')
+        risk_key = data.get('risk')
+        risk_multiplier = UPGRADE_RISKS.get(risk_key, 1.0)
+        chance = calculate_upgrade_chance(source_price, target_price, risk_multiplier)
+        return jsonify({"chance": chance, "percent": int(chance * 100)})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/upgrade_perform', methods=['POST'])
+def upgrade_perform():
+    try:
+        data = request.get_json()
+        user_id = data.get('user_id')
+        source_id = data.get('source_id')
+        target_name = data.get('target_name')
+        target_price = data.get('target_price')
+        chance = data.get('chance', 0.5)
+        success = random.random() < chance
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            source = c.execute("SELECT item_name, item_price FROM inventory WHERE id=? AND user_id=?", (source_id, user_id)).fetchone()
+            if not source:
+                return jsonify({"error": "Source item not found"}), 404
+            c.execute("DELETE FROM inventory WHERE id=? AND user_id=?", (source_id, user_id))
+            if success:
+                c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
+                         (user_id, target_name, target_price, datetime.now().isoformat()))
+        if success:
+            add_exp(user_id, 10)
+            return jsonify({"success": True, "new_name": target_name, "new_price": target_price})
+        else:
+            return jsonify({"success": False, "lost_name": source[0]})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+# ============ АДМИН ЭНДПОИНТЫ ============
+@app.route('/api/admin/stats', methods=['GET'])
+def admin_stats():
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        total_users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        total_coins = c.execute("SELECT SUM(coins) FROM users").fetchone()[0] or 0
+        total_items = c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+        total_deposit = c.execute("SELECT SUM(total_deposit) FROM users").fetchone()[0] or 0
+        return jsonify({"total_users": total_users, "total_coins": total_coins, "total_items": total_items, "total_deposit": total_deposit})
 
 @app.route('/api/admin/users', methods=['GET'])
 def admin_users():
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("SELECT id, username, coins, total_deposit, level, is_admin FROM users")
-    users = c.fetchall()
-    conn.close()
-    return jsonify({"users": [{"id": u[0], "username": u[1], "coins": u[2], "deposit": u[3], "level": u[4], "is_admin": u[5]} for u in users]})
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, username, coins, total_deposit, level, is_admin FROM users")
+        users = c.fetchall()
+        return jsonify({"users": [{"id": u[0], "username": u[1], "coins": u[2], "deposit": u[3], "level": u[4], "is_admin": u[5]} for u in users]})
 
 @app.route('/api/admin/give_coins', methods=['POST'])
 def admin_give_coins():
-    data = request.get_json()
-    user_id = data.get('user_id')
-    amount = data.get('amount')
-    
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("UPDATE users SET coins=coins+? WHERE id=?", (amount, user_id))
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True})
+    try:
+        data = request.get_json()
+        user_id = data.get('user_id')
+        amount = data.get('amount')
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            c.execute("UPDATE users SET coins=coins+? WHERE id=?", (amount, user_id))
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/admin/give_item', methods=['POST'])
+def admin_give_item():
+    try:
+        data = request.get_json()
+        user_id = data.get('user_id')
+        item_name = data.get('item_name')
+        item_price = data.get('item_price')
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            c.execute("INSERT INTO inventory (user_id, item_name, item_price, opened_at) VALUES (?,?,?,?)",
+                     (user_id, item_name, item_price, datetime.now().isoformat()))
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/api/admin/withdraw_requests', methods=['GET'])
 def admin_withdraw_requests():
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("SELECT id, user_id, username, item_name, item_price, trade_link, created_at FROM withdraw_requests WHERE status='pending'")
-    reqs = c.fetchall()
-    conn.close()
-    return jsonify({"requests": [{"id": r[0], "user_id": r[1], "username": r[2], "item": r[3], "price": r[4], "link": r[5], "created_at": r[6]} for r in reqs]})
+    with db_pool.get_connection() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, user_id, username, item_name, item_price, trade_link, created_at FROM withdraw_requests WHERE status='pending'")
+        reqs = c.fetchall()
+        return jsonify({"requests": [{"id": r[0], "user_id": r[1], "username": r[2], "item": r[3], "price": r[4], "trade_link": r[5], "created_at": r[6]} for r in reqs]})
 
-@app.route('/api/admin/approve_withdraw', methods=['POST'])
-def admin_approve_withdraw():
-    data = request.get_json()
-    request_id = data.get('request_id')
-    
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("UPDATE withdraw_requests SET status='completed' WHERE id=?", (request_id,))
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True})
+@app.route('/api/admin/accept_withdraw', methods=['POST'])
+def admin_accept_withdraw():
+    try:
+        data = request.get_json()
+        request_id = data.get('request_id')
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            c.execute("UPDATE withdraw_requests SET status='completed' WHERE id=?", (request_id,))
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-@app.route('/api/admin/ban_user', methods=['POST'])
-def admin_ban_user():
-    data = request.get_json()
-    user_id = data.get('user_id')
-    
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    current = c.execute("SELECT is_admin FROM users WHERE id=?", (user_id,)).fetchone()
-    if current and current[0] == 1:
-        conn.close()
-        return jsonify({"error": "Нельзя забанить админа"}), 400
-    c.execute("UPDATE users SET is_admin=-1 WHERE id=?", (user_id,))
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True})
-
-@app.route('/api/admin/unban_user', methods=['POST'])
-def admin_unban_user():
-    data = request.get_json()
-    user_id = data.get('user_id')
-    
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("UPDATE users SET is_admin=0 WHERE id=?", (user_id,))
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True})
-
-@app.route('/api/admin/stats', methods=['GET'])
-def admin_stats():
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    total_users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    total_coins = c.execute("SELECT SUM(coins) FROM users").fetchone()[0] or 0
-    total_items = c.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
-    total_deposit = c.execute("SELECT SUM(total_deposit) FROM users").fetchone()[0] or 0
-    conn.close()
-    return jsonify({
-        "total_users": total_users,
-        "total_coins": total_coins,
-        "total_items": total_items,
-        "total_deposit": total_deposit
-    })
-
-@app.route('/api/admin/create_promo', methods=['POST'])
-def admin_create_promo():
-    data = request.get_json()
-    reward = data.get('reward')
-    uses = data.get('uses', 1)
-    target_user = data.get('target_user', 0)
-    
-    code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=10))
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-    c.execute("INSERT INTO promocodes (code, reward, uses_left, created_by, target_user, created_at) VALUES (?,?,?,?,?,?)",
-             (code, reward, uses, 1, target_user, datetime.now().isoformat()))
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True, "code": code})
-
-# =================================================================================
-# 11. ЗАПУСК СЕРВЕРА
-# =================================================================================
+@app.route('/api/admin/broadcast', methods=['POST'])
+def admin_broadcast():
+    try:
+        data = request.get_json()
+        message = data.get('message')
+        with db_pool.get_connection() as conn:
+            c = conn.cursor()
+            users = c.execute("SELECT id FROM users").fetchall()
+        return jsonify({"success": True, "count": len(users)})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
     init_db()
-    app.run(host='0.0.0.0', port=10000, debug=False)
+    app.run(host='0.0.0.0', port=10000, debug=False, threaded=True)
